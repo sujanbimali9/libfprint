@@ -134,6 +134,7 @@ driver_sources = {
         'drivers/goodixmoc/goodix.c',
         'drivers/goodixmoc/goodix_proto.c',
     ),
+    'goodixtls581a' : files('drivers/goodixtls/goodix581a.c'),
     'fpcmoc' : files('drivers/fpcmoc/fpc.c'),
     'realtek' : files('drivers/realtek/realtek.c'),
     'focaltech_moc' : files('drivers/focaltech_moc/focaltech_moc.c'),
@@ -147,6 +148,8 @@ helper_sources = {
     'aes3k': files('drivers/aes3k.c'),
     'openssl': files(),
     'pixman': files(),
+    'goodixtls': files('drivers/goodixtls/goodix_proto.c','drivers/goodixtls/goodix.c','drivers/goodixtls/goodixtls.c','drivers/goodixtls/goodix5xx.c'),
+    'sigfm': files(),
     'udev': files(),
     'virtual': files('drivers/virtual-device-listener.c'),
 }
@@ -241,13 +244,19 @@ libnbis = static_library('nbis',
     ]),
     install: false)
 
+private_link_with = [libnbis]
+if 'sigfm' in driver_helpers
+    subdir('sigfm')
+    private_link_with += libsigfm
+endif
+
 libfprint_private = static_library('fprint-private',
     sources: [
         fpi_enums,
         libfprint_private_sources,
     ],
     dependencies: deps,
-    link_with: libnbis,
+    link_with: private_link_with,
     install: false)
 
 libfprint_drivers = static_library('fprint-drivers',

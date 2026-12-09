@@ -379,6 +379,13 @@ foreach test_name: unit_tests
     )
 endforeach
 
+if 'goodixtls581a' in supported_drivers
+    test('goodix581a-frame-layout',
+        executable('test-goodix581a-frame-layout', 'test-goodix581a-frame-layout.c',
+            dependencies: libfprint_private_dep, link_with: libfprint_drivers),
+        suite: ['unit-tests'], env: envs)
+endif
+
 # Run udev rule generator with fatal warnings
 hwdb_envs = envs
 hwdb_envs.set('UDEV_HWDB', udev_hwdb.full_path())

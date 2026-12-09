@@ -20,8 +20,92 @@
 #define FP_COMPONENT "image_device"
 #include "fpi-log.h"
 
+#include <config.h>
+
 #include "fp-image-device-private.h"
 #include "fp-image-device.h"
+#include "fpi-image.h"
+
+#ifdef HAVE_SIGFM
+#include "fp-print-private.h"
+#include "sigfm/sigfm.hpp"
+
+/* Enrollment and capture-quality rules ported from Space-Dev0's 581a SIGFM
+ * integration (patches 12 and 13), which raised genuine acceptance from 5/10
+ * to 16/20 in labelled hardware tests.
+ *
+ * A new enrollment press scoring this many inliers against an already stored
+ * stage repeats an existing placement and adds no coverage of the finger. It
+ * is about twice the best score any wrong finger reached.
+ */
+#define SIGFM_ENROLL_DUPLICATE_INLIERS 16
+
+/* Every validated press covered at least 62% of the sensor with ridge detail;
+ * a partial press leaves flat areas. Below this, ask for a better press. */
+#define SIGFM_MIN_COVERAGE 0.55
+
+/* Fraction of 8x8 tiles whose grey-level standard deviation shows ridges. */
+static gdouble
+sigfm_image_coverage (const guchar *data, gint width, gint height)
+{
+  const gint tile = 8;
+  const gdouble min_std = 25.0;
+  gint active = 0;
+  gint total = 0;
+
+  for (gint ty = 2; ty + tile <= height - 2; ty += tile)
+    for (gint tx = 2; tx + tile <= width - 2; tx += tile)
+      {
+        gdouble sum = 0.0;
+        gdouble sum_sq = 0.0;
+        const gdouble n = tile * tile;
+
+        for (gint y = ty; y < ty + tile; y++)
+          for (gint x = tx; x < tx + tile; x++)
+            {
+              const gdouble v = data[y * width + x];
+              sum += v;
+              sum_sq += v * v;
+            }
+
+        total++;
+        if (sum_sq / n - (sum / n) * (sum / n) >= min_std * min_std)
+          active++;
+      }
+
+  return total > 0 ? (gdouble) active / total : 0.0;
+}
+
+/* Returns TRUE if @probe nearly duplicates a stage already in @enroll_print. */
+static gboolean
+sigfm_enroll_stage_is_duplicate (FpPrint *enroll_print, FpPrint *probe_print)
+{
+  SigfmImgInfo *probe;
+
+  if (!enroll_print->prints || !probe_print->prints || probe_print->prints->len != 1)
+    return FALSE;
+
+  probe = g_ptr_array_index (probe_print->prints, 0);
+
+  for (guint i = 0; i < enroll_print->prints->len; i++)
+    {
+      g_autofree gchar *label = g_strdup_printf ("enroll duplicate stage %u", i + 1);
+      gint score = sigfm_match_score (probe,
+                                      g_ptr_array_index (enroll_print->prints, i),
+                                      label);
+
+      fp_dbg ("SIGFM enroll: candidate similarity to stage %u: %d", i + 1, score);
+      if (score >= SIGFM_ENROLL_DUPLICATE_INLIERS)
+        {
+          g_message ("SIGFM enroll: rejecting near-duplicate press (stage %u, score %d)",
+                     i + 1, score);
+          return TRUE;
+        }
+    }
+
+  return FALSE;
+}
+#endif
 
 /**
  * SECTION: fpi-image-device
@@ -238,6 +322,99 @@ fp_image_device_maybe_complete_action (FpImageDevice *self, GError *error)
     }
 }
 
+#ifdef HAVE_SIGFM
+typedef struct
+{
+  GPtrArray *templates;
+  FpPrint   *print;
+  gint       threshold;
+  gboolean   partial_press;
+} SigfmIdentifyData;
+
+static void
+sigfm_identify_data_free (SigfmIdentifyData *data)
+{
+  g_ptr_array_unref (data->templates);
+  g_object_unref (data->print);
+  g_free (data);
+}
+
+/* SIGFM matching costs far more than bozorth3, so it runs off the main loop.
+ * Returns the index of the matching template, or -1. A template that cannot
+ * be matched is logged and skipped, so that it does not block the others. */
+static void
+sigfm_identify_thread_func (GTask        *task,
+                            gpointer      source_object,
+                            gpointer      task_data,
+                            GCancellable *cancellable)
+{
+  SigfmIdentifyData *data = task_data;
+  guint i;
+
+  for (i = 0; i < data->templates->len; i++)
+    {
+      g_autoptr(GError) error = NULL;
+      FpPrint *template = g_ptr_array_index (data->templates, i);
+      FpiMatchResult match;
+
+      if (g_task_return_error_if_cancelled (task))
+        return;
+
+      match =  fpi_print_sigfm_match(template, data->print, data->threshold, &error);
+      if (match == FPI_MATCH_SUCCESS)
+        {
+          g_task_return_int (task, i);
+          return;
+        }
+      if (match == FPI_MATCH_ERROR)
+        fp_warn ("Skipping template %u: %s", i, error->message);
+    }
+
+  g_task_return_int (task, -1);
+}
+
+static void
+fpi_image_device_sigfm_identified (GObject      *source_object,
+                                   GAsyncResult *res,
+                                   gpointer      user_data)
+{
+  FpImageDevice *self = FP_IMAGE_DEVICE (source_object);
+  FpDevice *device = FP_DEVICE (self);
+  FpImageDevicePrivate *priv = fp_image_device_get_instance_private (self);
+  SigfmIdentifyData *data = g_task_get_task_data (G_TASK (res));
+  GError *error = NULL;
+  FpPrint *result = NULL;
+  gssize index;
+
+  priv->minutiae_scan_active = FALSE;
+
+  index = g_task_propagate_int (G_TASK (res), &error);
+  if (error)
+    {
+      fp_image_device_maybe_complete_action (self, error);
+      fpi_image_device_deactivate (self, TRUE);
+      return;
+    }
+
+  if (index >= 0)
+    result = g_ptr_array_index (data->templates, index);
+
+  /* A failed match on a partial press says more about the capture than about
+   * the finger, so ask for a better press instead of reporting a mismatch. */
+  if (!result && data->partial_press)
+    {
+      fpi_device_identify_report (device, NULL, NULL,
+                                  fpi_device_retry_new_msg (FP_DEVICE_RETRY_CENTER_FINGER,
+                                                            "Center your finger on the sensor"));
+      fp_image_device_maybe_complete_action (self, NULL);
+      return;
+    }
+
+  fpi_device_identify_report (device, result, g_object_ref (data->print), NULL);
+  fp_image_device_maybe_complete_action (self, NULL);
+}
+#endif
+
 static void
 fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, gpointer user_data)
 {
@@ -253,7 +430,9 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
   priv = fp_image_device_get_instance_private (FP_IMAGE_DEVICE (device));
   priv->minutiae_scan_active = FALSE;
 
-  if (!fp_image_detect_minutiae_finish (image, res, &error))
+  if (priv->algorithm == FPI_PRINT_SIGFM ?
+      !fpi_image_extract_sigfm_finish (image, res, &error) :
+      !fp_image_detect_minutiae_finish (image, res, &error))
     {
       /* Cancel operation . */
       if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
@@ -282,7 +461,7 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
   if (!error)
     {
       print = fp_print_new (device);
-      fpi_print_set_type (print, FPI_PRINT_NBIS);
+      fpi_print_set_type (print, priv->algorithm);
       if (!fpi_print_add_from_image (print, image, &error))
         {
           g_clear_object (&print);
@@ -296,6 +475,30 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
             }
         }
     }
+
+#ifdef HAVE_SIGFM
+  if (print && priv->algorithm == FPI_PRINT_SIGFM && action == FPI_DEVICE_ACTION_ENROLL)
+    {
+      FpPrint *enroll_print;
+      gdouble coverage = sigfm_image_coverage (image->data, image->width, image->height);
+
+      fpi_device_get_enroll_data (device, &enroll_print);
+      g_message ("SIGFM enroll: ridge coverage %.2f", coverage);
+
+      if (coverage < SIGFM_MIN_COVERAGE)
+        {
+          g_clear_object (&print);
+          error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_CENTER_FINGER,
+                                            "Center your finger on the sensor");
+        }
+      else if (sigfm_enroll_stage_is_duplicate (enroll_print, print))
+        {
+          g_clear_object (&print);
+          error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
+                                            "Too similar to an earlier press. Move your finger to cover a different area.");
+        }
+    }
+#endif
 
   if (action == FPI_DEVICE_ACTION_ENROLL)
     {
@@ -329,6 +532,34 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
       FpPrint *result = NULL;
 
       fpi_device_get_identify_data (device, &templates);
+
+#ifdef HAVE_SIGFM
+      if (priv->algorithm == FPI_PRINT_SIGFM && !error)
+        {
+          g_autoptr(GTask) task = NULL;
+          SigfmIdentifyData *data = g_new0 (SigfmIdentifyData, 1);
+
+          /* The thread gets its own array, as the caller may change the
+           * gallery while matching runs. */
+          data->templates = g_ptr_array_copy (templates, (GCopyFunc) g_object_ref, NULL);
+          g_ptr_array_set_free_func (data->templates, g_object_unref);
+          data->print = g_steal_pointer (&print);
+          data->threshold = priv->sigfm_threshold;
+          data->partial_press = sigfm_image_coverage (image->data, image->width,
+                                                      image->height) < SIGFM_MIN_COVERAGE;
+
+          /* Keeps the action from completing until matching is done. */
+          priv->minutiae_scan_active = TRUE;
+
+          task = g_task_new (self, fpi_device_get_cancellable (device),
+                             fpi_image_device_sigfm_identified, NULL);
+          g_task_set_source_tag (task, fpi_image_device_sigfm_identified);
+          g_task_set_task_data (task, data, (GDestroyNotify) sigfm_identify_data_free);
+          g_task_run_in_thread (task, sigfm_identify_thread_func);
+          return;
+        }
+#endif
+
       for (i = 0; !error && i < templates->len; i++)
         {
           FpPrint *template = g_ptr_array_index (templates, i);
@@ -485,10 +716,20 @@ fpi_image_device_image_captured (FpImageDevice *self, FpImage *image)
 
   /* XXX: We also detect minutiae in capture mode, we solely do this
    *      to normalize the image which will happen as a by-product. */
-  fp_image_detect_minutiae (image,
-                            fpi_device_get_cancellable (FP_DEVICE (self)),
-                            fpi_image_device_minutiae_detected,
-                            self);
+  if (priv->algorithm == FPI_PRINT_SIGFM)
+    {
+      fpi_image_extract_sigfm (image,
+                               fpi_device_get_cancellable (FP_DEVICE (self)),
+                               fpi_image_device_minutiae_detected,
+                               self);
+    }
+  else
+    {
+      fp_image_detect_minutiae (image,
+                                fpi_device_get_cancellable (FP_DEVICE (self)),
+                                fpi_image_device_minutiae_detected,
+                                self);
+    }
 
   /* XXX: This is wrong if we add support for raw capture mode. */
   fp_image_device_change_state (self, FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF);

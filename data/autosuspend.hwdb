@@ -263,6 +263,11 @@ usb:v27C6p660A*
  ID_AUTOSUSPEND=1
  ID_PERSIST=0
 
+# Supported by libfprint driver goodixtls581a
+usb:v27C6p581A*
+ ID_AUTOSUSPEND=1
+ ID_PERSIST=0
+
 # Supported by libfprint driver mafpmoc
 usb:v3274p8012*
  ID_AUTOSUSPEND=1
@@ -540,7 +545,6 @@ usb:v27C6p55A2*
 usb:v27C6p55A4*
 usb:v27C6p55B4*
 usb:v27C6p5740*
-usb:v27C6p581A*
 usb:v27C6p589A*
 usb:v27C6p5E0A*
 usb:v27C6p5F10*
